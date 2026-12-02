@@ -110,6 +110,10 @@ static int randombytes_wasi_randombytes(void *buf, size_t n) {
 }
 #endif /* defined(__wasi__) */
 
+#if defined(__linux__) || defined(GNU_KFREEBSD)
+static int randombytes_linux_randombytes_urandom(void *buf, size_t n);
+#endif
+
 #if (defined(__linux__) || defined(__GNU__)) && (defined(USE_GLIBC) || defined(SYS_getrandom))
 # if defined(USE_GLIBC)
 // getrandom is declared in glibc.
@@ -133,7 +137,16 @@ static int randombytes_linux_randombytes_getrandom(void *buf, size_t n)
 		do {
 			ret = getrandom((char *)buf + offset, chunk, 0);
 		} while (ret == -1 && errno == EINTR);
-		if (ret < 0) return ret;
+# if defined(__linux__) || defined(GNU_KFREEBSD)
+		/* Kernels before 3.17 do not have getrandom. Android allows
+		 * them up to Android 7.x, and bionic below API 28 has no
+		 * getrandom wrapper, so the raw syscall above is what runs
+		 * there. Read /dev/urandom instead. */
+		if (ret == -1 && errno == ENOSYS) {
+			return randombytes_linux_randombytes_urandom((char *)buf + offset, n);
+		}
+# endif
+		if (ret <= 0) return -1;
 		offset += ret;
 		n -= ret;
 	}
@@ -142,9 +155,16 @@ static int randombytes_linux_randombytes_getrandom(void *buf, size_t n)
 }
 #endif /* (defined(__linux__) || defined(__GNU__)) && (defined(USE_GLIBC) || defined(SYS_getrandom)) */
 
-#if (defined(__linux__) || defined(GNU_KFREEBSD)) && !defined(SYS_getrandom)
+#if defined(__linux__) || defined(GNU_KFREEBSD)
 
-# if defined(__linux__)
+/* Android: an app runs long after init has seeded the pool, and the app
+ * SELinux domain may not be allowed the entropy-count ioctl, so the
+ * urandom fallback does not wait for entropy there. */
+# if defined(__linux__) && !defined(__ANDROID__)
+#  define RANDOMBYTES_WAIT_FOR_ENTROPY
+# endif
+
+# if defined(RANDOMBYTES_WAIT_FOR_ENTROPY)
 static int randombytes_linux_read_entropy_ioctl(int device, int *entropy)
 {
 	return ioctl(device, RNDGETENTCNT, entropy);
@@ -253,20 +273,23 @@ static int randombytes_linux_wait_for_entropy(int device)
 	}
 	return retcode;
 }
-# endif /* defined(__linux__) */
+# endif /* defined(RANDOMBYTES_WAIT_FOR_ENTROPY) */
 
 
 static int randombytes_linux_randombytes_urandom(void *buf, size_t n)
 {
-	int fd;
+	int fd, ret = 0;
 	size_t offset = 0, count;
 	ssize_t tmp;
 	do {
-		fd = open("/dev/urandom", O_RDONLY);
+		fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
 	} while (fd == -1 && errno == EINTR);
 	if (fd == -1) return -1;
-# if defined(__linux__)
-	if (randombytes_linux_wait_for_entropy(fd) == -1) return -1;
+# if defined(RANDOMBYTES_WAIT_FOR_ENTROPY)
+	if (randombytes_linux_wait_for_entropy(fd) == -1) {
+		close(fd);
+		return -1;
+	}
 # endif
 
 	while (n > 0) {
@@ -275,15 +298,17 @@ static int randombytes_linux_randombytes_urandom(void *buf, size_t n)
 		if (tmp == -1 && (errno == EAGAIN || errno == EINTR)) {
 			continue;
 		}
-		if (tmp == -1) return -1; /* Unrecoverable IO error */
+		if (tmp <= 0) { /* Unrecoverable IO error, or end of file */
+			ret = -1;
+			break;
+		}
 		offset += tmp;
 		n -= tmp;
 	}
 	close(fd);
-	assert(n == 0);
-	return 0;
+	return ret;
 }
-#endif /* defined(__linux__) && !defined(SYS_getrandom) */
+#endif /* defined(__linux__) || defined(GNU_KFREEBSD) */
 
 
 #if defined(BSD)
