@@ -192,7 +192,7 @@ static int randombytes_linux_wait_for_entropy(int device)
 	const int bits = 128;
 	struct pollfd pfd;
 	int fd;
-	FILE *proc_file;
+	FILE *proc_file = NULL;
 	int retcode, retcode_error = 0; // Used as return codes throughout this function
 	int entropy = 0;
 
@@ -220,14 +220,16 @@ static int randombytes_linux_wait_for_entropy(int device)
 		return -1;
 	}
 	if (entropy >= bits) {
+		if (strategy == PROC) fclose(proc_file);
 		return 0;
 	}
 
 	do {
-		fd = open("/dev/random", O_RDONLY);
+		fd = open("/dev/random", O_RDONLY | O_CLOEXEC);
 	} while (fd == -1 && errno == EINTR); /* EAGAIN will not occur */
 	if (fd == -1) {
 		/* Unrecoverable IO error */
+		if (strategy == PROC) fclose(proc_file);
 		return -1;
 	}
 
@@ -243,7 +245,8 @@ static int randombytes_linux_wait_for_entropy(int device)
 			} else if (strategy == PROC) {
 				retcode = randombytes_linux_read_entropy_proc(proc_file, &entropy);
 			} else {
-				return -1; // Unreachable
+				retcode_error = -1; // Unreachable
+				break;
 			}
 
 			if (retcode != 0) {
