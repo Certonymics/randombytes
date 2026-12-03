@@ -35,10 +35,10 @@ int __wrap_syscall(int n, char *buf, size_t buflen, int flags);
 int __real_syscall(int n, char *buf, size_t buflen, int flags);
 #endif /* defined(__linux__) && defined(SYS_getrandom) */
 
-#if defined(__linux__) && !defined(SYS_getrandom)
+#if defined(__linux__)
 int __wrap_ioctl(int fd, int code, int* ret);
 int __real_ioctl(int fd, int code, int* ret);
-#endif /* defined(__linux__) && !defined(SYS_getrandom) */
+#endif /* defined(__linux__) */
 
 // ======== Test definitions ========
 
@@ -102,6 +102,27 @@ static void test_getrandom_glib_interrupted(void) {
 	assert(memcmp(buf, zero, 20) != 0);
 }
 
+static void test_getrandom_syscall_enosys(void) {
+	/* Kernel without getrandom: fall back to /dev/urandom */
+	syscall_called = 0;
+	uint8_t zero[64] = {};
+	uint8_t buf[sizeof(zero)] = {};
+	const int ret = randombytes(buf, sizeof(buf));
+	assert(ret == 0);
+	assert(syscall_called == 1);
+	assert(memcmp(buf, zero, sizeof(zero)) != 0);
+}
+
+static void test_getrandom_glib_enosys(void) {
+	glib_getrandom_called = 0;
+	uint8_t zero[64] = {};
+	uint8_t buf[sizeof(zero)] = {};
+	const int ret = randombytes(buf, sizeof(buf));
+	assert(ret == 0);
+	assert(glib_getrandom_called == 1);
+	assert(memcmp(buf, zero, sizeof(zero)) != 0);
+}
+
 static void test_issue_17(void) {
 	uint8_t buf1[20] = {}, buf2[sizeof(buf1)] = {};
 	const int ret1 = randombytes(buf1, sizeof(buf1));
@@ -140,6 +161,9 @@ int __wrap_getrandom(char *buf, size_t buflen, int flags) {
 		// Fill only 16 bytes, the caller should retry
 		const size_t current_buflen = buflen <= 16 ? buflen : 16;
 		return __real_getrandom(buf, current_buflen, flags);
+	} else if (current_test == test_getrandom_glib_enosys) {
+		errno = ENOSYS;
+		return -1;
 	} else if (current_test == test_getrandom_glib_interrupted) {
 		if (glib_getrandom_called < 5) {
 			errno = EINTR;
@@ -156,6 +180,9 @@ int __wrap_syscall(int n, char *buf, size_t buflen, int flags) {
 		// Fill only 16 bytes, the caller should retry
 		const size_t current_buflen = buflen <= 16 ? buflen : 16;
 		return __real_syscall(n, buf, current_buflen, flags);
+	} else if (current_test == test_getrandom_syscall_enosys) {
+		errno = ENOSYS;
+		return -1;
 	} else if (current_test == test_getrandom_syscall_interrupted) {
 		if (syscall_called < 5) {
 			errno = EINTR;
@@ -166,7 +193,9 @@ int __wrap_syscall(int n, char *buf, size_t buflen, int flags) {
 }
 #endif /* defined(__linux__) && (defined(SYS_getrandom) or glibc version > 2.24) */
 
-#if defined(__linux__) && !defined(SYS_getrandom)
+#if defined(__linux__)
+/* The /dev/urandom path is compiled on every Linux build now, as the
+ * fallback when getrandom returns ENOSYS. */
 int __wrap_ioctl(int fd, int code, int* ret) {
 	if (current_test == test_issue_17) {
 		errno = ENOTTY;
@@ -178,7 +207,7 @@ int __wrap_ioctl(int fd, int code, int* ret) {
 	}
 	return __real_ioctl(fd, code, ret);
 }
-#endif /* defined(__linux__) && !defined(SYS_getrandom) */
+#endif /* defined(__linux__) */
 
 // ======== Main function ========
 
@@ -191,18 +220,24 @@ int main(void) {
 #if defined(__linux__) && defined(USE_GLIBC)
 	RUN_TEST(test_getrandom_glib_partial)
 	RUN_TEST(test_getrandom_glib_interrupted)
+	RUN_TEST(test_getrandom_glib_enosys)
 	SKIP_TEST(test_getrandom_syscall_partial)
 	SKIP_TEST(test_getrandom_syscall_interrupted)
+	SKIP_TEST(test_getrandom_syscall_enosys)
 #elif defined(__linux__) && defined(SYS_getrandom)
 	SKIP_TEST(test_getrandom_glib_partial)
 	SKIP_TEST(test_getrandom_glib_interrupted)
+	SKIP_TEST(test_getrandom_glib_enosys)
 	RUN_TEST(test_getrandom_syscall_partial)
 	RUN_TEST(test_getrandom_syscall_interrupted)
+	RUN_TEST(test_getrandom_syscall_enosys)
 #else
 	SKIP_TEST(test_getrandom_glib_partial)
 	SKIP_TEST(test_getrandom_glib_interrupted)
+	SKIP_TEST(test_getrandom_glib_enosys)
 	SKIP_TEST(test_getrandom_syscall_partial)
 	SKIP_TEST(test_getrandom_syscall_interrupted)
+	SKIP_TEST(test_getrandom_syscall_enosys)
 #endif /* defined(__linux__) && (defined(SYS_getrandom) or glibc version > 2.24) */
 #if defined(__linux__) && !defined(SYS_getrandom)
 	RUN_TEST(test_issue_17)
